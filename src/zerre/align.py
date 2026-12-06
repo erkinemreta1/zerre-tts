@@ -34,7 +34,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .text import PHONE_SET, PUNCTUATION, SP, UNK, VOICELESS, VOWEL_SET, language
+from . import text
+from .text import SP, UNK, language
 
 ALIGNER_MODEL = "facebook/wav2vec2-lv-60-espeak-cv-ft"
 ALIGNER_RATE = 16000
@@ -96,7 +97,7 @@ def ctc_viterbi(log_probs, labels, blank=0):
     path = np.empty(frames, dtype=np.int64)
     for t in range(frames - 1, -1, -1):
         path[t] = state
-        state -= back[t, state]
+        state -= int(back[t, state])
     return path
 
 
@@ -154,7 +155,7 @@ def silence_mask(level_db, settings):
 
 def pause_carrier(symbols, group):
     """Index of the token that receives a pause inside a run of non-phone tokens."""
-    for wanted in (PAUSING, PUNCTUATION, (SP,)):
+    for wanted in (PAUSING, text.PUNCTUATION, (SP,)):
         for index in group:
             if symbols[index] in wanted:
                 return index
@@ -167,7 +168,7 @@ def assemble(symbols, spans, frames, silent, hop, sample_rate, settings):
     Acoustic frame i is centred on sample ``i * hop`` (the convention of the
     stored mel/pitch features and of the synthesis frames).
     """
-    phones = [i for i, s in enumerate(symbols) if s in PHONE_SET or s == UNK]
+    phones = [i for i, s in enumerate(symbols) if s in text.PHONE_SET or s == UNK]
     count = len(phones)
     if count != len(spans) or count < 1:
         raise ValueError("phoneme count differs from alignment")
@@ -221,7 +222,7 @@ def quality(symbols, durations, spans, log_probs, labels, voiced, level_db, hop,
     ends = np.cumsum(durations)
     starts = ends - durations
     token_probability = np.array([float(np.exp(log_probs[a:b + 1, label]).mean()) for (a, b), label in zip(spans, labels)])
-    phone_frames = np.array([d for s, d in zip(symbols, durations) if s in PHONE_SET or s == UNK])
+    phone_frames = np.array([d for s, d in zip(symbols, durations) if s in text.PHONE_SET or s == UNK])
 
     def voiced_share(wanted):
         total = hits = 0
@@ -233,7 +234,7 @@ def quality(symbols, durations, spans, log_probs, labels, voiced, level_db, hop,
 
     pause = np.zeros(len(voiced), dtype=bool)
     for symbol, start, end in zip(symbols, starts, ends):
-        if symbol not in PHONE_SET and symbol != UNK:
+        if symbol not in text.PHONE_SET and symbol != UNK:
             pause[start:end] = True
     speech_seconds = float((~pause).sum() * hop / sample_rate)
     return {
@@ -245,8 +246,8 @@ def quality(symbols, durations, spans, log_probs, labels, voiced, level_db, hop,
         "pause_frames": int(pause.sum()),
         "leading_frames": int(durations[0]),
         "trailing_frames": int(durations[-1]),
-        "vowel_voiced": voiced_share(lambda s: s in VOWEL_SET),
-        "voiceless_voiced": voiced_share(lambda s: s in VOICELESS),
+        "vowel_voiced": voiced_share(lambda s: s in text.VOWEL_SET),
+        "voiceless_voiced": voiced_share(lambda s: s in text.VOICELESS),
         "pause_voiced": round(float(voiced[pause].mean()), 4) if pause.any() else None,
         "pause_level_db": round(float(level_db[pause].mean()), 1) if pause.any() else None,
         "speech_level_db": round(float(np.percentile(level_db[~pause], 95)), 1) if (~pause).any() else None,
@@ -272,7 +273,8 @@ class PhoneRecognizer:
         self.blank = int(self.model.config.pad_token_id)
         self.name = name
         self.revision = vocabulary.parent.name   # snapshot directory = commit hash
-        missing = [p for p in sorted(PHONE_SET) if p not in self.vocabulary and p not in label_fallback()]
+        fallback = label_fallback()
+        missing = [p for p in sorted(text.PHONE_SET) if p not in self.vocabulary and fallback.get(p) not in self.vocabulary]
         if missing:
             raise ValueError(f"recogniser has no label for inventory phones {missing}")
 
@@ -298,7 +300,7 @@ def align_utterance(recognizer, phonemized, wave, voiced, config, settings):
     frames = len(wave) // config.hop
     if len(wave) != frames * config.hop or len(voiced) != frames:
         raise ValueError("waveform length must be frames * hop")
-    labels = [recognizer.label(s) for s in symbols if s in PHONE_SET or s == UNK]
+    labels = [recognizer.label(s) for s in symbols if s in text.PHONE_SET or s == UNK]
     log_probs = recognizer.log_probs(wave, config.sample_rate)
     spans = token_spans(log_probs, labels, recognizer.blank)
     level = frame_energy_db(wave, config.hop, settings.energy_window)

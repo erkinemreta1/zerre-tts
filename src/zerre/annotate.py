@@ -27,15 +27,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from . import text as text_frontend
 from .align import ALIGNER_MODEL, AlignmentSettings, PhoneRecognizer, align_utterance
 from .config import ANNOTATION_VERSION, Config
 from .journal import append, atomic_json, file_hash, recover
 from .text import (
-    PHONE_SET,
-    SYMBOL_TO_ID,
     UNK,
-    VOICELESS,
-    VOWEL_SET,
     Phonemized,
     frontend_fingerprint,
     frontend_runtime,
@@ -43,7 +40,7 @@ from .text import (
 )
 
 SPLITS = ("train", "validation", "test")
-FRICATIVES = frozenset(("f", "θ", "s", "ʃ"))
+FRICATIVES = frozenset(("f", "θ", "s", "ʃ", "x"))
 
 
 def load_acoustic_rows(features, split, config):
@@ -68,7 +65,7 @@ def text_key(text):
 def phonemize_texts(rows, cache, workers=16, log=print):
     known = {}
     for record in recover(cache):
-        known[record["text_hash"]] = Phonemized(tuple(record["symbols"]), tuple(SYMBOL_TO_ID[s] for s in record["symbols"]),
+        known[record["text_hash"]] = Phonemized(tuple(record["symbols"]), tuple(text_frontend.SYMBOL_TO_ID[s] for s in record["symbols"]),
                                                 tuple(record["stress"]), tuple(record["unknown"]))
     todo = {}
     for row in rows:
@@ -94,9 +91,9 @@ def boundary_offsets(symbols, durations, voiced, reach=6):
     ends = np.cumsum(durations)
     active = [i for i, d in enumerate(durations) if d > 0]
     for a, b in zip(active[:-1], active[1:]):
-        if symbols[a] in VOWEL_SET and symbols[b] in VOICELESS:
+        if symbols[a] in text_frontend.VOWEL_SET and symbols[b] in text_frontend.VOICELESS:
             kind, before = "vowel_to_voiceless", True
-        elif symbols[a] in FRICATIVES and symbols[b] in VOWEL_SET:
+        elif symbols[a] in FRICATIVES and symbols[b] in text_frontend.VOWEL_SET:
             kind, before = "fricative_to_vowel", False
         else:
             continue
@@ -169,6 +166,7 @@ def main():
     parser.add_argument("--max-phones-per-second", type=float, default=30.0)
     args = parser.parse_args()
     config = Config.from_dict(json.loads(args.config.read_text())) if args.config else Config()
+    text_frontend.set_language(config.language)
     settings = AlignmentSettings(min_pause_frames=args.min_pause_frames)
     limits = {key: getattr(args, key) for key in ("max_weak_phone_fraction", "min_token_probability", "max_phone_frames",
                                                     "min_vowel_voiced", "min_phones_per_second", "max_phones_per_second")}
@@ -311,7 +309,7 @@ def main():
                 continue
             accepted.append(entry)
             for symbol, frames in zip(result.symbols, durations):
-                if symbol in PHONE_SET or symbol == UNK:
+                if symbol in text_frontend.PHONE_SET or symbol == UNK:
                     phone_frames[row["speaker"]][symbol].append(frames)
                 else:
                     pause_tokens[symbol] += 1

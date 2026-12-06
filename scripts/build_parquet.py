@@ -105,6 +105,19 @@ def shards_of(repo, limit):
     return files[:limit] if limit else files
 
 
+def source_schema():
+    import pyarrow as pa
+
+    return pa.schema([
+        ("id", pa.string()), ("text_id", pa.string()), ("voice_id", pa.string()),
+        ("text", pa.string()), ("split", pa.string()), ("category", pa.string()),
+        ("origin", pa.string()), ("source_id", pa.string()), ("source_license", pa.string()),
+        ("source_url", pa.string()), ("duration_seconds", pa.float64()),
+        ("sample_rate", pa.int64()), ("asr_transcript", pa.string()),
+        ("audio", pa.struct([("bytes", pa.binary()), ("path", pa.string())])),
+    ])
+
+
 def run(voices, shards, max_hours, output):
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -116,16 +129,7 @@ def run(voices, shards, max_hours, output):
     completed_seconds = 0.0
     stats = {"seen": 0, "kept": 0, "rejected": {}, "per_voice": {}}
     seen_texts = set()
-
-    schema = pa.schema([
-        ("id", pa.string()), ("text_id", pa.string()), ("voice_id", pa.string()),
-        ("text", pa.string()), ("split", pa.string()), ("category", pa.string()),
-        ("origin", pa.string()), ("source_id", pa.string()), ("source_license", pa.string()),
-        ("source_url", pa.string()), ("duration_seconds", pa.float64()),
-        ("sample_rate", pa.int64()), ("asr_transcript", pa.string()),
-        ("audio", pa.struct([("bytes", pa.binary()), ("path", pa.string())])),
-    ])
-
+    schema = source_schema()
     output.parent.mkdir(parents=True, exist_ok=True)
     writer = pq.ParquetWriter(output, schema)
     try:

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import torch
 
+from . import lang
 from .config import CHECKPOINT_FORMAT, Config
 from .model import TinyVoca, UtteranceTooLong
 from .text import (
@@ -30,6 +31,11 @@ _TEXT_END = re.compile("[\\s" + chr(0xFEFF) + "]+$")
 _CLOSING = "\"'”’)]»"                               # these may stand after the last mark: She said "go!"
 
 
+def _select_checkpoint_language(state):
+    code = os.environ.get(lang.LANGUAGE_VARIABLE) or state["config"].get("language") or lang.DEFAULT_LANGUAGE
+    return set_language(code)
+
+
 def load_model(path, device="cpu", check_frontend=True):
     """``check_frontend=False`` lets a checkpoint speak tokens of the other
     front end (same inventory, slightly different conventions): for listening
@@ -37,6 +43,9 @@ def load_model(path, device="cpu", check_frontend=True):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if state.get("format_version") != CHECKPOINT_FORMAT:
         raise ValueError("unsupported checkpoint format: byte-token checkpoints (format 2-3) cannot be used with this code")
+    pack = _select_checkpoint_language(state)
+    if tuple(state["frontend"]["symbols"]) != pack.symbols:
+        raise ValueError("checkpoint token inventory does not match the selected language")
     if check_frontend and state["frontend"]["fingerprint"] != frontend_fingerprint():
         raise ValueError("checkpoint was trained with a different phoneme inventory/front end")
     model = TinyVoca(Config.from_dict(state["config"]))
@@ -46,7 +55,9 @@ def load_model(path, device="cpu", check_frontend=True):
 
 def match_frontend(path):
     """Select the front end the checkpoint was trained with."""
-    wanted = torch.load(path, map_location="cpu", weights_only=True)["frontend"]["fingerprint"]
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    _select_checkpoint_language(state)
+    wanted = state["frontend"]["fingerprint"]
     for name in FRONTENDS:
         set_frontend(name)
         try:
@@ -210,8 +221,9 @@ def main():
         match_frontend(args.checkpoint)
     model = load_model(args.checkpoint, args.device, check_frontend=not args.allow_frontend_mismatch)
     # The checkpoint stores internal speaker ids; the public names are neutral.
-    aliases = {"SES-A": model.config.speakers[0], "SES-B": model.config.speakers[1],
-               "A": model.config.speakers[0], "B": model.config.speakers[1]}
+    aliases = {}
+    for letter, speaker in zip(("A", "B"), model.config.speakers):
+        aliases[letter] = aliases[f"SES-{letter}"] = speaker
     voice = aliases.get((args.voice or "").upper(), args.voice or model.config.speakers[0])
     if voice not in model.config.speakers:
         parser.exit(2, f"voice {voice!r} is not in this checkpoint; available: {', '.join(model.config.speakers)}\n")

@@ -24,7 +24,6 @@ from filelock import FileLock, Timeout
 from .config import Config
 from .journal import append, atomic_json, file_hash, json_safe, recover
 from .prosody import voicing as frame_voicing
-from .text import language
 
 MIN_FRAMES = 32
 
@@ -110,7 +109,7 @@ def prepare_split(args, c):
     rejects = args.output / (args.split+".rejected.jsonl")
     metadata_path = args.output/(args.split+".preparation.json")
     identity = {"acoustic":c.acoustic_fingerprint,
-                "language":language().code,
+                "language":c.language,
                 "sources":[{"path":str(p.resolve()), "sha256":file_hash(p)} for p in args.inputs],
                 "text_column":args.text_column, "speaker_column":args.speaker_column, "speakers":list(c.speakers),
                 # Admission limits affect which rows finish as rejects, not tensor contents.
@@ -160,7 +159,7 @@ def prepare_split(args, c):
                         raise ValueError("text must be a nonempty string")
                     if speaker not in c.speakers:
                         raise ValueError(f"unknown speaker {speaker!r}; expected {c.speakers}")
-                    provenance = json_safe({k:row[k] for k in ("text_id", "origin", "source_id", "source_license", "source_url", "teacher_model", "reference_audio") if k in row})
+                    provenance = json_safe({k:row[k] for k in ("text_id", "origin", "source_id", "source_speaker_id", "source_license", "source_url", "teacher_model", "reference_audio") if k in row})
                     audio = row["audio"]
                     if isinstance(audio, dict):
                         audio = io.BytesIO(audio["bytes"]) if audio.get("bytes") is not None else source.parent / audio["path"]

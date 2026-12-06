@@ -32,8 +32,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from . import lang
 from .infer import load_model, match_frontend
-from .text import SYMBOLS, frontend_fingerprint, frontend_identity
+from .text import frontend_fingerprint, frontend_identity
 
 INPUTS = ("tokens", "stress", "voice", "speed", "pitch_shift", "pitch_range")
 OUTPUTS = ("audio", "durations")
@@ -68,12 +69,26 @@ def _synthesis_kernel(window):
 class Exportable(nn.Module):
     """Single-utterance synthesis in ONNX-friendly operations."""
 
-    def __init__(self, model, external_noise=False):
+    def __init__(self, model, external_noise=False, gate_unvoiced_harmonics=False, *, kurmanci_prosody=False):
         super().__init__()
         self.model = model
         self.external_noise = external_noise
         c = model.config
         v = model.vocoder
+        self.kurmanci_prosody = kurmanci_prosody
+        if kurmanci_prosody:
+            if c.language != "ku":
+                raise ValueError("Kurmanci prosody requires a Kurmanci checkpoint")
+            symbols = lang.get(c.language).symbol_to_id
+            self.bos_id = symbols["<bos>"]
+            self.comma_id = symbols[","]
+            self.question_id = symbols["?"]
+        self.gate_unvoiced_harmonics = gate_unvoiced_harmonics
+        if gate_unvoiced_harmonics:
+            pack = lang.get(c.language)
+            unvoiced = ~model.phone_tokens.clone()
+            unvoiced[[pack.symbol_to_id[symbol] for symbol in sorted(pack.voiceless)]] = True
+            self.register_buffer("unvoiced_tokens", unvoiced, persistent=False)
         causal = list(range(c.cep_causal))
         anti = [c.synth_fft - 1 - i for i in range(c.cep_anti)]
         for name, (real, imaginary) in (("harmonic", _cepstrum_matrices(causal + anti, c.synth_fft)),
@@ -133,7 +148,7 @@ class Exportable(nn.Module):
         wave = core + (harmonics - whole) * torch.cos((whole + 1) * theta)
         return wave * torch.sqrt(2.0 / harmonics)
 
-    def _vocoder(self, hidden, f0, total, noise):
+    def _vocoder(self, hidden, f0, total, noise, harmonic_gain=None):
         c = self.model.config
         v = self.model.vocoder
         last = total - 1
@@ -158,12 +173,34 @@ class Exportable(nn.Module):
         shape = torch.cat((shape[..., :1] + gain, shape[..., 1:]), dim=-1)
         noise_real, noise_imaginary = self._response(shape, self.noise_real, self.noise_imaginary)
         pulses = self._pulses(f0)
+        if harmonic_gain is not None:
+            # Fade between neighbouring frame gains before filtering the excitation.
+            next_gain = torch.cat((harmonic_gain[:, 1:], harmonic_gain[:, -1:]), dim=1)
+            gain = torch.lerp(harmonic_gain[..., None], next_gain[..., None], self.ramp)
+            pulses = pulses * gain.flatten(1)
         if noise is None:
             noise = torch.randn_like(pulses)
         else:
             noise = noise.index_select(1, torch.arange(c.hop * total, device=hidden.device))
         return (self._filter(pulses, harmonic_real, harmonic_imaginary, "synth", c.synth_fft, c.synth_hop)
                 + self._filter(noise, noise_real, noise_imaginary, "noise", c.noise_fft, c.noise_hop))
+
+    def _phrase_pitch(self, tokens, stress, durations, ends, frame, pitch):
+        phones = self.model.phone_tokens[tokens] & (durations > 0)
+        last_phone = torch.where(phones, ends, 0).amax(1, keepdim=True)
+        start = torch.where(phones, ends - durations, last_phone).amin(1, keepdim=True)
+        position = ((frame - start + 0.5) / (last_phone - start).clamp_min(1)).clamp(0, 1)
+        stressed = self.model.vowel_tokens[tokens] & (stress == 1) & phones
+        centres = ends.to(pitch.dtype) - 0.5 * durations
+        anchor = torch.where(stressed, centres, 0).amax(1, keepdim=True)
+        anchor = torch.where(anchor > 0, anchor, start + 0.65 * (last_phone - start))
+        frames_per_second = self.model.config.sample_rate / self.model.config.hop
+        accent = torch.exp(-0.5 * ((frame + 0.5 - anchor) / (0.105 * frames_per_second)) ** 2)
+        question = (tokens == self.question_id).any(1, keepdim=True)
+        # One broad prominence, with a gentler release for questions.
+        tail = ((position - 0.72) / 0.28).clamp(0, 1)
+        contour = 0.07 * (0.5 - position) + 0.13 * accent - torch.where(question, 0.035, 0.12) * tail**2
+        return pitch + contour
 
     def forward(self, tokens, stress, voice, speed, pitch_shift, pitch_range, noise=None):
         m = self.model
@@ -175,6 +212,15 @@ class Exportable(nn.Module):
         frames = torch.round((torch.exp(output[..., 0].clamp(0, math.log1p(400))) - 1) / speed).long().clamp_min(1)
         present = m.phone_tokens[tokens] | (output[..., 1] > 0)
         durations = torch.where(present, frames, torch.zeros_like(frames))
+        if self.kurmanci_prosody:
+            vowel = m.vowel_tokens[tokens]
+            # Compress unusually long vowels while retaining their relative timing.
+            threshold = round(0.16 * c.sample_rate / c.hop)
+            shortened = durations - torch.round(0.35 * (durations - threshold).clamp_min(0)).long()
+            durations = torch.where(vowel, shortened, durations)
+            durations = torch.where(tokens == self.bos_id, durations.clamp_max(4), durations)
+            pause = torch.round(0.105 * c.sample_rate / c.hop / speed).long().clamp(3, 20)
+            durations = torch.where(tokens == self.comma_id, torch.maximum(durations, pause), durations)
         # Repeat token states by duration.
         ends = durations.cumsum(1)
         total = ends[0, -1]
@@ -198,14 +244,23 @@ class Exportable(nn.Module):
         # Same contour shaping as TinyVoca.synthesize (jitter smoothing + soft
         # clamp), so the browser and the Python path cannot drift apart.
         pitch = m.shape_pitch(pitch, voicing)
+        if self.kurmanci_prosody:
+            pitch = self._phrase_pitch(tokens, stress, durations, ends, frame, pitch)
         condition = torch.stack((pitch.clamp(-2.0, 1.5), voiced, prosody[..., 2].clamp(-4.5, 3.0)), dim=-1)
         acoustic = m.acoustic_stack(prosody_hidden + m.prosody_projection(condition), frame_mask)
-        f0 = (c.pitch_reference_hz * torch.exp(pitch + pitch_shift)).clamp(c.f0_min, c.f0_max)
-        return self._vocoder(acoustic, f0, total, noise), durations
+        f0 = (c.pitch_reference_hz * torch.exp(pitch + pitch_shift)).clamp(c.synth_f0_min, c.synth_f0_max)
+        f0 = f0.clamp(c.f0_min, c.f0_max)
+        harmonic_gain = None
+        if self.gate_unvoiced_harmonics:
+            unvoiced = self.unvoiced_tokens[tokens].gather(1, index)
+            # Keep a weak periodic residual through transitions to voiced phones.
+            harmonic_gain = 1.0 - 0.92 * unvoiced.to(pitch.dtype)
+        return self._vocoder(acoustic, f0, total, noise, harmonic_gain), durations
 
 
-def example_inputs(length=24):
-    tokens = torch.randint(5, len(SYMBOLS), (1, length))
+def example_inputs(length=24, vocab_size=None):
+    size = lang.current().vocab_size if vocab_size is None else vocab_size
+    tokens = torch.randint(5, size, (1, length))
 
     def one(value):
         return torch.tensor([value], dtype=torch.float32)
@@ -213,9 +268,9 @@ def example_inputs(length=24):
     return tokens, torch.zeros_like(tokens), torch.tensor([0]), one(1.0), one(0.0), one(1.0)
 
 
-def export(model, path, external_noise=False, opset=17):
-    wrapper = Exportable(model, external_noise).eval()
-    inputs = example_inputs()
+def export(model, path, external_noise=False, opset=17, *, gate_unvoiced_harmonics=False, kurmanci_prosody=False):
+    wrapper = Exportable(model, external_noise, gate_unvoiced_harmonics, kurmanci_prosody=kurmanci_prosody).eval()
+    inputs = example_inputs(vocab_size=model.config.vocab_size)
     names = list(INPUTS)
     axes = {"tokens": {1: "tokens"}, "stress": {1: "tokens"}, "audio": {1: "samples"}, "durations": {1: "tokens"}}
     if external_noise:
@@ -230,10 +285,11 @@ def export(model, path, external_noise=False, opset=17):
 
 def metadata(model, checkpoint):
     c = model.config
+    pack = lang.get(c.language)
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    return {"sample_rate": c.sample_rate, "hop": c.hop, "voices": list(c.speakers), "symbols": list(SYMBOLS),
+    return {"sample_rate": c.sample_rate, "hop": c.hop, "language": c.language, "voices": list(c.speakers), "symbols": list(pack.symbols),
             "max_tokens": c.max_tokens, "max_frames": c.max_frames, "step": state.get("step"),
-            "frontend": frontend_identity().get("phonemizer", "espeak"), "frontend_fingerprint": frontend_fingerprint(),
+            "frontend": frontend_identity(pack).get("phonemizer", "espeak"), "frontend_fingerprint": frontend_fingerprint(pack),
             "inputs": list(INPUTS), "outputs": list(OUTPUTS)}
 
 
@@ -243,12 +299,21 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--external-noise", action="store_true", help="Take the noise signal as an input (for exact comparisons)")
     parser.add_argument("--opset", type=int, default=17)
+    parser.add_argument("--gate-unvoiced-harmonics", action="store_true",
+                        help="Attenuate periodic excitation for voiceless phones and pauses")
+    parser.add_argument("--kurmanci-prosody", action="store_true", help="Shape Kurmanci phrase timing and pitch")
     args = parser.parse_args()
     match_frontend(args.checkpoint)
     model = load_model(args.checkpoint, "cpu")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    export(model, args.output, args.external_noise, args.opset)
-    args.output.with_suffix(".json").write_text(json.dumps(metadata(model, args.checkpoint), ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    export(model, args.output, args.external_noise, args.opset, gate_unvoiced_harmonics=args.gate_unvoiced_harmonics,
+           kurmanci_prosody=args.kurmanci_prosody)
+    details = metadata(model, args.checkpoint)
+    if args.gate_unvoiced_harmonics:
+        details["gate_unvoiced_harmonics"] = True
+    if args.kurmanci_prosody:
+        details["kurmanci_prosody"] = True
+    args.output.with_suffix(".json").write_text(json.dumps(details, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     print(f"wrote {args.output} ({args.output.stat().st_size / 1e6:.1f} MB) and {args.output.with_suffix('.json').name}")
 
 

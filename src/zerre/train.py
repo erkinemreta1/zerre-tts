@@ -1,4 +1,4 @@
-"""From-scratch training on validated durations. Running this starts paid compute.
+"""Train on validated durations, optionally initializing from a generator checkpoint.
 
 There is no learned aligner and no alignment loss: token durations come from
 the annotation layer and must cover the acoustic frames exactly. The waveform
@@ -18,11 +18,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from . import lang
 from .config import CHECKPOINT_FORMAT, Config
 from .data import AnnotatedDataset, BucketSampler, collate
 from .losses import Discriminators, SpectralLoss, discriminator_loss, generator_gan_loss, masked_mean
 from .model import TinyVoca
 from .text import frontend_fingerprint, frontend_identity
+from .warmstart import warm_start_generator
 
 WEIGHTS = {"duration": 1.0, "pause": 1.0, "pitch": 2.0, "pitch_spread": 2.0, "voicing": 1.0, "energy": 1.0, "mel_head": 2.0,
            "stft": 2.0, "mel": 10.0}
@@ -180,8 +182,9 @@ def atomic_save(value, path):
 
 
 def export_model(model, path, step, annotation=None):
+    pack = lang.get(model.config.language)
     atomic_save({"format_version": CHECKPOINT_FORMAT, "config": model.config.to_dict(), "step": step,
-                 "frontend": {**frontend_identity(), "fingerprint": frontend_fingerprint()}, "annotation": annotation,
+                 "frontend": {**frontend_identity(pack), "fingerprint": frontend_fingerprint(pack)}, "annotation": annotation,
                  "model": {k: v.detach().cpu() for k, v in model.state_dict().items()}}, path)
 
 
@@ -301,24 +304,31 @@ def main():
     parser.add_argument("--max-seconds", type=float, default=3600, help="Wall-time cap per invocation; save and exit at a step boundary")
     parser.add_argument("--deadline-file", type=Path, help="Budget JSON with an absolute 'deadline'; training saves and exits before it")
     parser.add_argument("--deadline-margin", type=float, default=300)
-    parser.add_argument("--resume", type=Path, help="Continue the same run exactly (same recipe, data and configuration)")
-    parser.add_argument("--init-from", type=Path, help="Start a NEW run from another run's checkpoint with a changed recipe: "
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume", type=Path, help="Continue the same run exactly (same recipe, data and configuration)")
+    source.add_argument("--init-from", type=Path, help="Start a NEW run from another run's checkpoint with a changed recipe: "
                         "weights, step counter and already-trained critics are taken over; the data order starts fresh")
+    source.add_argument("--warm-start", type=Path, help="Initialize a fresh run from an inference or training checkpoint: "
+                        "transfer generator weights and shared token rows, and learn the target voices from step zero")
     parser.add_argument("--new-data", action="store_true", help="With --init-from: the checkpoint comes from a different annotation "
                         "run or front end (same symbol inventory)")
     parser.add_argument("--stop-file", type=Path, help="Save and exit after a step when this file appears")
     parser.add_argument("--recorded-voicing", action="store_true", help="Use the pitch tracker's voicing as it is, "
                         "without marking vowel frames voiced")
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
+    parser.add_argument("--no-cache", action="store_true", help="Stream features from disk with bounded host memory")
+    parser.add_argument("--validation-batch", type=int, default=8, help="Utterances per validation batch")
     args = parser.parse_args()
     if min(args.steps, args.batch_frames, args.max_batch, args.save_every, args.keep_every, args.log_every, args.crops, args.gan_ramp) < 1:
         parser.error("steps, batch limits and intervals must be positive")
+    if args.validation_batch < 1:
+        parser.error("--validation-batch must be positive")
     if args.max_seconds <= 0 or args.learning_rate <= 0 or args.lr_half_life <= 0 or not 0 <= args.teacher_final <= 1:
         parser.error("time cap, learning rate and half life must be positive; teacher_final in [0, 1]")
     if set(args.weights) - set(WEIGHTS) or min(args.gan_ratio, args.feature_matching, args.gan_scale_max) < 0:
         parser.error(f"--weights may only override {sorted(WEIGHTS)}; GAN settings must be non-negative")
-    if args.resume and args.init_from:
-        parser.error("--init-from starts a new run; --resume continues one")
+    if args.warm_start and args.new_data:
+        parser.error("--new-data is for --init-from; --warm-start already uses the target data")
 
     # The budget file is re-read while training so a deliberate extension (or cut) takes effect.
     budget = {"deadline": math.inf, "checked": time.time()}
@@ -336,11 +346,12 @@ def main():
     if time.time() >= deadline():
         raise SystemExit("the cloud budget deadline has passed (or is too close); not starting")
     c = Config.from_dict(json.loads(args.config.read_text())) if args.config else Config()
+    lang.set_language(c.language)
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    train = AnnotatedDataset(args.train, c, voiced_vowels=not args.recorded_voicing)
-    validation = AnnotatedDataset(args.validation, c, voiced_vowels=not args.recorded_voicing)
+    train = AnnotatedDataset(args.train, c, cache=not args.no_cache, voiced_vowels=not args.recorded_voicing)
+    validation = AnnotatedDataset(args.validation, c, cache=not args.no_cache, voiced_vowels=not args.recorded_voicing)
     check_leakage(train, validation)
     if train.annotation != validation.annotation:
         raise ValueError("train and validation manifests come from different annotation runs")
@@ -348,7 +359,7 @@ def main():
         raise FileExistsError("output directory is not empty; use --resume or a new directory")
     pool = balanced_indices(train, args.subset) if args.subset else list(range(len(train)))
     validation_indices = balanced_indices(validation, args.validation_size)
-    if not args.no_preload:
+    if not (args.no_preload or args.no_cache):
         train.preload(pool)
         validation.preload(validation_indices)
     system, critics = TrainingSystem(c).to(args.device), Discriminators().to(args.device)
@@ -367,6 +378,7 @@ def main():
     recipe["weights"] = {**WEIGHTS, **{key: float(value) for key, value in args.weights.items()}}
     recipe["branched_from"] = None
     step = 0
+    elapsed_before_resume = 0.0
 
     def compatible(state, what, same_data=True):
         if state.get("format_version") != CHECKPOINT_FORMAT:
@@ -377,9 +389,11 @@ def main():
         if state["config"] != c.to_dict():
             raise ValueError("checkpoint was trained with a different model configuration")
     if args.resume:
-        state = torch.load(args.resume, map_location=args.device, weights_only=True)
+        state = torch.load(args.resume, map_location="cpu", weights_only=True)
         compatible(state, "resumed")
         recipe["branched_from"] = state["recipe"].get("branched_from")
+        if "warm_start" in state["recipe"]:
+            recipe["warm_start"] = state["recipe"]["warm_start"]
         if state["datasets"] != fingerprints or state["recipe"] != recipe:
             raise ValueError("resume recipe or dataset mismatch (use --init-from to branch a new run with a changed recipe)")
         system.load_state_dict(state["system"])
@@ -391,6 +405,8 @@ def main():
         if str(args.device).startswith("cuda") and state["cuda_rng"] is not None:
             torch.cuda.set_rng_state_all([x.cpu() for x in state["cuda_rng"]])
         step = state["step"]
+        elapsed_before_resume = state.get("elapsed_training_seconds", 0.0)
+        del state
     elif args.init_from:
         state = torch.load(args.init_from, map_location=args.device, weights_only=True)
         # The symbol inventory is fixed (vocabulary size is part of the configuration),
@@ -411,6 +427,10 @@ def main():
         recipe["branched_from"] = {"step": step, "recipe": state["recipe"], "datasets": state["datasets"], "loaded": loaded}
         if args.new_data:
             recipe["branched_from"].update(frontend=state["frontend"], annotation=state["annotation"])
+    elif args.warm_start:
+        state = torch.load(args.warm_start, map_location="cpu", weights_only=True)
+        recipe["warm_start"] = {"checkpoint": args.warm_start.name, **warm_start_generator(system.model, state)}
+        del state
     if step >= args.steps:
         raise ValueError("checkpoint already reached requested total steps")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -425,11 +445,14 @@ def main():
 
     def snapshot():
         return {"format_version": CHECKPOINT_FORMAT, "config": c.to_dict(), "frontend": frontend_fingerprint(), "annotation": train.annotation,
-                "step": step, "datasets": fingerprints, "recipe": recipe, "system": system.state_dict(), "critics": critics.state_dict(),
+                "step": step, "elapsed_training_seconds": elapsed_before_resume + time.monotonic() - start,
+                "datasets": fingerprints, "recipe": recipe, "system": system.state_dict(), "critics": critics.state_dict(),
                 "optimizer": optimizer.state_dict(), "critic_optimizer": critic_optimizer.state_dict(), "sampler": sampler.state(),
                 "torch_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state_all() if str(args.device).startswith("cuda") else None}
     if step == args.gan_start and not args.resume:
         atomic_save(snapshot(), args.output / f"step-{step:08d}.pt")
+    if args.warm_start:
+        atomic_save(snapshot(), args.output / "last.pt")
     window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
     while step < args.steps:
         batch = collate([train[pool[i]] for i in sampler.next()], args.device)
@@ -452,7 +475,7 @@ def main():
                           audio_seconds_per_second=window["frames"] * c.hop / c.sample_rate / max(seconds, 1e-9),
                           learning_rate=optimizer.param_groups[0]["lr"])
             if save:
-                record.update(validate(system, validation, validation_indices, args.device, recipe["weights"]))
+                record.update(validate(system, validation, validation_indices, args.device, recipe["weights"], args.validation_batch))
                 state = snapshot()
                 atomic_save(state, args.output / "last.pt")
                 export_model(system.model, args.output / "inference.pt", step, train.annotation)

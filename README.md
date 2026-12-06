@@ -8,14 +8,15 @@ data, the language layer and everything around them are new.
 **Demo: https://erkinemreta1.github.io/zerre-tts/** ·
 **Weights: https://huggingface.co/erkint/zerre-tts**
 
+[Kurmancî release and usage guide](docs/kurmanci.md) · [Kurmancî model on Hugging Face](https://huggingface.co/erkint/zerre-tts-kurmanci)
+
 - **8.5 MB int8 ONNX** (fp32: 21.4 MB) — quantisation changes nothing measurable.
 - ~4.5M parameters, 24 kHz, two voices (`SES-A`, `SES-B`).
 - Evaluation: **1.3% WER** on held-out clips, **12.7%** on new sentences
   (Whisper large-v3, Turkish). Small sets — a sanity check, not a benchmark.
 - Phoneme-based: text → eSpeak NG (`tr`) phonemes → acoustic model →
   source-filter vocoder. In the browser, a 25k-word lexicon plus rules.
-- Language-pack design: add a language under `src/zerre/lang/`, the core stays
-  untouched. A Kurdish (Kurmanji) pack is planned.
+- Language packs for Turkish and Kurmancî live under `src/zerre/lang/`.
 - No server, no API key, no upload: the model downloads once and the audio is
   synthesised on the device.
 

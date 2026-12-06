@@ -2,12 +2,12 @@
 
 import os
 
-from . import tr
+from . import ku, tr
 from .base import Language
 
 __all__ = ["LANGUAGES", "Language", "current", "current_code", "get", "set_language"]
 
-LANGUAGES = {"tr": tr.LANGUAGE}
+LANGUAGES = {"tr": tr.LANGUAGE, "ku": ku.LANGUAGE}
 DEFAULT_LANGUAGE = "tr"
 LANGUAGE_VARIABLE = "ZERRE_LANG"
 

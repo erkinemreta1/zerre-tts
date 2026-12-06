@@ -139,14 +139,15 @@ def set_frontend(name):
     _frontend = name
 
 
-def frontend_identity():
+def frontend_identity(pack=None):
+    pack = _LANGUAGE if pack is None else pack
     return {
         "frontend_version": FRONTEND_VERSION,
-        "language": _LANGUAGE.code,
-        "voice": _LANGUAGE.espeak_voice,
+        "language": pack.code,
+        "voice": pack.espeak_voice,
         "separator": SEPARATOR,
-        "symbols": list(SYMBOLS),
-        "fallback": {key: list(value) for key, value in sorted(_LANGUAGE.fallback.items())},
+        "symbols": list(pack.symbols),
+        "fallback": {key: list(value) for key, value in sorted(pack.fallback.items())},
     }
 
 
@@ -155,8 +156,12 @@ def frontend_runtime():
     return {"espeak_version": espeak_version()}
 
 
-def frontend_fingerprint():
-    return hashlib.sha256(json.dumps(frontend_identity(), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+def fingerprint_identity(identity):
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def frontend_fingerprint(pack=None):
+    return fingerprint_identity(frontend_identity(pack))
 
 
 def normalize_text(text):

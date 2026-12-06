@@ -22,8 +22,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from . import lang
 from .config import Config
-from .text import PHONE_IDS, SYMBOL_TO_ID, VOWELS
 
 
 class UtteranceTooLong(ValueError):
@@ -241,9 +241,9 @@ class SourceFilter(nn.Module):
 
 
 class TinyVoca(nn.Module):
-    def __init__(self, config=Config()):
+    def __init__(self, config=None):
         super().__init__()
-        self.config = c = config
+        self.config = c = Config() if config is None else config
         self.tokens = nn.Embedding(c.vocab_size, c.channels, padding_idx=0)
         self.stress = nn.Embedding(3, c.channels)
         self.voices = nn.Embedding(len(c.speakers), c.channels)
@@ -260,11 +260,13 @@ class TinyVoca(nn.Module):
         self.prosody_projection = nn.Linear(3, c.channels)
         self.acoustic_stack = Stack(c, c.acoustic_layers)
         self.vocoder = SourceFilter(c)
+        pack = lang.get(c.language)
         phones = torch.zeros(c.vocab_size, dtype=torch.bool)
-        phones[sorted(PHONE_IDS)] = True
+        phones[sorted(pack.phone_ids)] = True
         self.register_buffer("phone_tokens", phones, persistent=False)
         vowels = torch.zeros(c.vocab_size, dtype=torch.bool)
-        vowels[[SYMBOL_TO_ID[v] for v in VOWELS]] = True
+        symbol_to_id = pack.symbol_to_id
+        vowels[[symbol_to_id[v] for v in pack.vowels]] = True
         self.register_buffer("vowel_tokens", vowels, persistent=False)
 
     def encode(self, tokens, stress, lengths, speakers):

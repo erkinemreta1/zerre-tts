@@ -1,10 +1,21 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from zerre.align import ALIGNER_MODEL, label_fallback
+from zerre.align import ALIGNER_MODEL, ctc_viterbi, label_fallback
 from zerre.text import PHONE_SET, UNK, language
+
+
+def test_ctc_backtrace_reaches_state_148():
+    labels = np.ones(74, dtype=np.int64)
+    expected = np.arange(2 * len(labels) + 1)
+    # Repeated labels need intervening blanks. Alternating blank/label emissions
+    # leave exactly one path, including the final blank at extended state 148.
+    log_probs = np.full((len(expected), 2), -np.inf)
+    log_probs[expected, expected % 2] = 0.0
+    np.testing.assert_array_equal(ctc_viterbi(log_probs, labels), expected)
 
 
 def test_fallback_has_unknown_and_turkish_velar_stop():

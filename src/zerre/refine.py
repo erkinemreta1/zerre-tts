@@ -13,18 +13,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .text import PHONE_SET, PHONES
-
-SILENCE_CLASS = len(PHONES)
-OTHER_CLASS = len(PHONES) + 1
-CLASSES = len(PHONES) + 2
-_PHONE_CLASS = {phone: index for index, phone in enumerate(PHONES)}
+from . import text
 
 
 def symbol_class(symbol):
-    if symbol in PHONE_SET:
-        return _PHONE_CLASS[symbol]
-    return OTHER_CLASS if symbol == "<unk>" else SILENCE_CLASS
+    if symbol in text.PHONE_SET:
+        return text.PHONES.index(symbol)
+    return len(text.PHONES) + (symbol == text.UNK)
 
 
 class FrameClassifier(nn.Module):
@@ -36,7 +31,7 @@ class FrameClassifier(nn.Module):
         self.speaker = nn.Embedding(speakers, channels)
         self.input = nn.Conv1d(n_mels, channels, 5, padding=2)
         self.blocks = nn.ModuleList(nn.Conv1d(channels, channels, 3, padding=1) for _ in range(3))
-        self.output = nn.Conv1d(channels, CLASSES, 1)
+        self.output = nn.Conv1d(channels, len(text.PHONES) + 2, 1)
 
     def forward(self, mel, speaker):
         x = self.input(mel.transpose(1, 2)) + self.speaker(speaker).transpose(1, 2)
@@ -125,7 +120,7 @@ def refine(items, config, device="cuda", iterations=2, band=4, steps=3000, batch
                 if step % 1000 == 0 or step == steps - 1:
                     log(f"refine iteration={iteration + 1} held_out_fold={held_out} step={step + 1} loss={loss.item():.4f}")
             model.eval()
-            prior = torch.bincount(labels[low_train:high_train], minlength=CLASSES).float().clamp_min(1)
+            prior = torch.bincount(labels[low_train:high_train], minlength=model.output.out_channels).float().clamp_min(1)
             prior = (prior / prior.sum()).log()
             with torch.inference_mode():
                 for number in np.flatnonzero(fold == held_out):
